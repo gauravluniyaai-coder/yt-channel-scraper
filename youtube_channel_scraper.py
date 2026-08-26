@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-YouTube Channel Full Scraper
-============================
+YouTube Channel Full Scraper (Concurrent)
+=========================================
 Paste a YouTube channel link and this tool pulls, in one run:
 
   1. All VIDEOS      -> transcripts (captions) + comments
@@ -10,12 +10,15 @@ Paste a YouTube channel link and this tool pulls, in one run:
   4. Community POSTS -> post text, likes, attachments
   5. Comments on each community post
 
+Everything runs SIMULTANEOUSLY using a thread pool (videos, shorts,
+live and community posts are scraped in parallel, not one by one).
+
 Everything is merged into a SINGLE .json file and a SINGLE .txt file,
 saved to your Desktop.
 
 Usage:
     python youtube_channel_scraper.py "https://www.youtube.com/@ChannelName"
-    python youtube_channel_scraper.py "https://www.youtube.com/channel/UCxxxx" --max-videos 50
+    python youtube_channel_scraper.py "https://youtube.com/@X" --max-videos 50 --workers 8
 
 Requirements:
     pip install -r requirements.txt
@@ -24,7 +27,8 @@ Requirements:
 Notes:
     - No YouTube Data API key needed. Uses public web endpoints.
     - Some videos have no captions -> transcript will be null.
-    - Comment counts are capped by --max-comments per video for speed.
+    - Comment counts capped by --max-comments per video for speed.
+    - Don't crank --workers too high or YouTube will rate-limit you (8 is a sweet spot).
 """
 
 import argparse
@@ -32,7 +36,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import requests
@@ -54,13 +60,26 @@ HEADERS = {
 }
 INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"  # public web client key
 
+_print_lock = threading.Lock()
+_progress = {"done": 0, "total": 0}
+
 
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
 
 def log(msg: str):
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+    with _print_lock:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def log_progress(msg: str):
+    """Log with an overall progress counter (thread-safe)."""
+    with _print_lock:
+        _progress["done"] += 1
+        done, total = _progress["done"], _progress["total"]
+        pct = f" ({done}/{total})" if total else ""
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}{pct}", flush=True)
 
 
 def safe_get(d, *keys, default=None):
@@ -70,10 +89,7 @@ def safe_get(d, *keys, default=None):
         if cur is None:
             return default
         if isinstance(k, int) and isinstance(cur, list):
-            if k < len(cur):
-                cur = cur[k]
-            else:
-                return default
+            cur = cur[k] if k < len(cur) else None
         elif isinstance(cur, dict):
             cur = cur.get(k)
         else:
@@ -94,7 +110,6 @@ def clean_text(s):
 def normalize_channel_url(url: str) -> str:
     """Accept many forms of channel links and normalize."""
     url = url.strip().rstrip("/")
-    # Already good forms
     for suffix in ("/videos", "/shorts", "/streams", "/community", "/featured"):
         if url.endswith(suffix):
             url = url[: -len(suffix)]
@@ -131,7 +146,6 @@ def resolve_channel(url: str) -> dict:
 def list_channel_items(base_url: str, tab: str, limit: int | None) -> list[dict]:
     """Flat-list all items in a channel tab (videos, shorts, or streams)."""
     target = f"{base_url}/{tab}"
-    log(f"Listing {tab} ...")
     opts = {
         "quiet": True,
         "extract_flat": "in_playlist",
@@ -142,12 +156,11 @@ def list_channel_items(base_url: str, tab: str, limit: int | None) -> list[dict]
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(target, download=False)
     except Exception as e:
-        log(f"  ! Could not list {tab}: {e}")
+        log(f"! Could not list {tab}: {e}")
         return []
 
-    entries = info.get("entries") or []
     items = []
-    for e in entries:
+    for e in info.get("entries") or []:
         if not e:
             continue
         vid = e.get("id")
@@ -160,19 +173,15 @@ def list_channel_items(base_url: str, tab: str, limit: int | None) -> list[dict]
             "duration": e.get("duration"),
             "view_count": e.get("view_count"),
         })
-    log(f"  -> found {len(items)} items in {tab}")
+    log(f"-> {tab}: found {len(items)} items")
     return items
 
 
 def fetch_video_details_and_comments(video_url: str, max_comments: int | None) -> tuple[dict, list]:
     """Full metadata + comments for a single video via yt-dlp."""
-    opts = {
-        "quiet": True,
-        "skip_download": True,
-        "getcomments": True,
-    }
+    opts = {"quiet": True, "skip_download": True, "getcomments": True}
     if max_comments:
-        opts["max_comments"] = max_comments  # (amount, replies, order)
+        opts["max_comments"] = max_comments
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
@@ -243,10 +252,9 @@ def get_transcript(video_id: str) -> dict | None:
             return None
         segments = [{"start": s.start, "duration": getattr(s, "duration", None),
                      "text": clean_text(s.text)} for s in fetched]
-        full_text = " ".join(s["text"] for s in segments)
         return {"language": getattr(fetched, "language_code", "unknown"),
                 "is_generated": getattr(fetched, "is_generated", None),
-                "full_text": full_text,
+                "full_text": " ".join(s["text"] for s in segments),
                 "segments": segments}
     except (TranscriptsDisabled,):
         return None
@@ -255,10 +263,33 @@ def get_transcript(video_id: str) -> dict | None:
 
 
 # --------------------------------------------------------------------------
+# Per-item worker (runs in parallel for every video/short/live)
+# --------------------------------------------------------------------------
+
+def process_item(item: dict, kind: str, include_transcripts: bool, max_comments: int | None) -> dict:
+    """Worker: transcript + details + comments for ONE video/short/live."""
+    title_preview = item.get("title", "")[:55]
+    log_progress(f"[{kind}] START \"{title_preview}\"")
+
+    if include_transcripts:
+        item["transcript"] = get_transcript(item["video_id"])
+    else:
+        item["transcript"] = None
+
+    details, comments = fetch_video_details_and_comments(item["url"], max_comments)
+    item["details"] = details
+    item["comments"] = comments
+
+    tr_status = "ok" if item["transcript"] else "none"
+    log_progress(f"[{kind}] DONE  \"{title_preview}\" (transcript: {tr_status}, comments: {len(comments)})")
+    return item
+
+
+# --------------------------------------------------------------------------
 # Community posts (+ their comments)
 # --------------------------------------------------------------------------
 
-def innertube_browse(params_b64: str, continuation: str | None = None) -> dict:
+def innertube_browse(params_b64: str | None = None, continuation: str | None = None) -> dict:
     """Call YouTube's internal browse endpoint (used for community pagination)."""
     body = {"context": {"client": {"clientName": "WEB", "clientVersion": "2.20240401.00.00"}}}
     if params_b64:
@@ -276,27 +307,22 @@ def innertube_browse(params_b64: str, continuation: str | None = None) -> dict:
 def parse_post(post_renderer: dict) -> dict:
     """Extract fields from a backstagePostRenderer."""
     post = {"post_text": "", "publish_time": "", "like_count": None,
-            "comment_count": None, "attachments": {}}
+            "comment_count": None, "attachments": {}, "comments": []}
 
     content = safe_get(post_renderer, "contentText", "runs") or []
     post["post_text"] = clean_text("".join(r.get("text", "") for r in content))
-
     post["publish_time"] = safe_get(post_renderer, "publishedTimeText", "simpleText", default="")
     vote = safe_get(post_renderer, "voteCount", "simpleText")
     if vote:
-        digits = re.sub(r"\D", "", vote.replace("K", "000").replace("M", "000000"))
         post["like_count"] = vote
     post["post_id"] = safe_get(post_renderer, "postId")
 
-    # Attachments: image / poll / video / multi-image
     back = safe_get(post_renderer, "backstageAttachment") or []
     att = {}
     for item in back:
         if "backstageImageRenderer" in item:
-            imgs = [safe_get(i, 0) or i for i in []]  # placeholder
             img = item["backstageImageRenderer"]
-            att.setdefault("images", []).append(
-                safe_get(img, "image", "sources", 0, "url"))
+            att.setdefault("images", []).append(safe_get(img, "image", "sources", 0, "url"))
         elif "pollRenderer" in item:
             poll = item["pollRenderer"]
             choices = [
@@ -304,7 +330,7 @@ def parse_post(post_renderer: dict) -> dict:
                  "votes": safe_get(c, "voteCountIfNotSelected", "simpleText")}
                 for c in safe_get(poll, "choices", default=[])
             ]
-            att["poll"] = {"question": safe_get(poll, "choices", default=[]), "options": choices}
+            att["poll"] = {"options": choices}
         elif "videoRenderer" in item:
             v = item["videoRenderer"]
             att.setdefault("videos", []).append({
@@ -318,6 +344,9 @@ def parse_post(post_renderer: dict) -> dict:
                 "title": clean_text(safe_get(p, "title", "simpleText")),
             })
     post["attachments"] = att
+
+    # stash continuation tokens for the comment-fetch worker
+    post["_comment_tokens"] = find_continuation_tokens(post_renderer)[:6]
     return post
 
 
@@ -361,8 +390,27 @@ def parse_comment_thread(node, comments):
             parse_comment_thread(v, comments)
 
 
-def fetch_community_posts(channel_base_url: str, max_posts: int | None, fetch_comments: bool):
-    """Scrape the /community tab including paginating and per-post comment threads."""
+def fetch_post_comments_worker(post: dict) -> dict:
+    """Worker: fetch all comment threads of ONE community post (parallel-safe)."""
+    comments = []
+    seen_texts = set()
+    for tok in post.pop("_comment_tokens", []):
+        try:
+            resp = innertube_browse(continuation=tok)
+        except Exception:
+            continue
+        parse_comment_thread(resp, comments)
+    post["comments"] = [
+        c for c in comments
+        if not (c["text"] in seen_texts or seen_texts.add(c["text"]))
+    ]
+    log_progress(f"[post] DONE  {post.get('post_id', '?')[:20]}... (comments: {len(post['comments'])})")
+    return post
+
+
+def fetch_community_posts(channel_base_url: str, max_posts: int | None,
+                          workers: int, fetch_comments: bool) -> tuple[list[dict], str]:
+    """Scrape the /community tab: pagination sequentially, comments in PARALLEL."""
     handle_or_id = channel_base_url.rsplit("/", 1)[-1]
     community_url = (
         f"https://www.youtube.com/{'channel/' + handle_or_id if handle_or_id.startswith('UC') else '@' + handle_or_id.lstrip('@')}/community"
@@ -375,8 +423,8 @@ def fetch_community_posts(channel_base_url: str, max_posts: int | None, fetch_co
     if not m:
         m = re.search(r"ytInitialData\s*=\s*({.*?});", r.text, re.DOTALL)
     if not m:
-        log("  ! Could not find ytInitialData — community posts may be disabled.")
-        return [], None
+        log("! Could not find ytInitialData — community posts may be disabled.")
+        return [], community_url
 
     data = json.loads(m.group(1))
 
@@ -395,18 +443,16 @@ def fetch_community_posts(channel_base_url: str, max_posts: int | None, fetch_co
         return posts
 
     posts_renderers = extract_posts(data)
-    continuation = None
     conts = find_continuation_tokens(data)
-    if conts:
-        continuation = conts[-1]
+    continuation = conts[-1] if conts else None
 
-    # Paginate
+    # Paginate (must stay sequential — each page depends on previous token)
     pages = 0
     while continuation and (not max_posts or len(posts_renderers) < max_posts) and pages < 40:
         try:
-            more = innertube_browse(None, continuation=continuation)
+            more = innertube_browse(continuation=continuation)
         except Exception as e:
-            log(f"  ! pagination stopped: {e}")
+            log(f"! community pagination stopped: {e}")
             break
         new_posts = extract_posts(more)
         if not new_posts:
@@ -415,38 +461,93 @@ def fetch_community_posts(channel_base_url: str, max_posts: int | None, fetch_co
         conts = find_continuation_tokens(more)
         continuation = conts[-1] if conts else None
         pages += 1
-        time.sleep(0.5)
+        time.sleep(0.4)
 
     if max_posts:
         posts_renderers = posts_renderers[:max_posts]
 
-    log(f"  -> found {len(posts_renderers)} community posts")
-    results = []
-    for idx, pr in enumerate(posts_renderers, 1):
-        post = parse_post(pr)
-        log(f"  [{idx}/{len(posts_renderers)}] fetching comments for post {post.get('post_id', '?')} ...")
-        post["comments"] = []
-        if fetch_comments:
-            # Comments live behind engagement-panel continuations inside the post node
-            tokens = find_continuation_tokens(pr)
-            seen_texts = set()
-            for tok in tokens[:6]:
+    posts = [parse_post(pr) for pr in posts_renderers]
+    log(f"-> community: found {len(posts)} posts")
+
+    # Fetch every post's comments IN PARALLEL
+    if fetch_comments and posts:
+        with ThreadPoolExecutor(max_workers=min(workers, len(posts))) as ex:
+            futures = {ex.submit(fetch_post_comments_worker, p): i for i, p in enumerate(posts)}
+            for fut in as_completed(futures):
+                idx = futures[fut]
                 try:
-                    resp = innertube_browse(None, continuation=tok)
-                except Exception:
-                    continue
-                before = len(post["comments"])
-                parse_comment_thread(resp, post["comments"])
-                time.sleep(0.3)
-            post["comments"] = [c for c in post["comments"] if not (c["text"] in seen_texts or seen_texts.add(c["text"]))]
-        results.append(post)
+                    posts[idx] = fut.result()
+                except Exception as e:
+                    log(f"  ! post comments failed: {e}")
 
-    return results, community_url
+    return posts, community_url
 
 
 # --------------------------------------------------------------------------
-# TXT rendering
+# Main pipeline (concurrent)
 # --------------------------------------------------------------------------
+
+def scrape_channel(url: str, max_videos: int | None, max_comments: int | None,
+                   max_posts: int | None, include_transcripts=True,
+                   include_posts=True, workers: int = 8) -> dict:
+    url = normalize_channel_url(url)
+    ch = resolve_channel(url)
+    base = ch["url"]
+
+    result = {
+        "source_url": url,
+        "scraped_at": datetime.now(timezone.utc).isoformat(),
+        "channel": ch,
+        "videos": {"items": []},
+        "shorts": {"items": []},
+        "live": {"items": []},
+        "posts": [],
+    }
+    tabs = [("videos", "videos"), ("shorts", "shorts"), ("streams", "live")]
+
+    # ---- PHASE 1: list all three tabs SIMULTANEOUSLY ----------------------
+    log(f"Listing videos + shorts + live tabs in parallel ...")
+    listed: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=len(tabs)) as ex:
+        futs = {ex.submit(list_channel_items, base, tab, max_videos): key
+                for tab, key in tabs}
+        for fut in as_completed(futs):
+            key = futs[fut]
+            try:
+                listed[key] = fut.result()
+            except Exception as e:
+                log(f"! listing {key} failed: {e}")
+                listed[key] = []
+
+    jobs = [(key, i, item) for key in ("videos", "shorts", "live") for i, item in enumerate(listed.get(key, []))]
+    _progress["total"] = len(jobs)
+    log(f"Total media items to scrape: {len(jobs)} "
+        f"(videos: {len(listed.get('videos', []))}, shorts: {len(listed.get('shorts', []))}, "
+        f"live: {len(listed.get('live', []))})")
+
+    # ---- PHASE 2: process EVERYTHING in parallel --------------------------
+    buckets: dict[str, list] = {k: [] for k, _ in tabs}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(process_item, item, key, include_transcripts, max_comments): (key, i)
+                   for key, i, item in jobs}
+        for fut in as_completed(futures):
+            key, i = futures[fut]
+            try:
+                buckets[key].append((i, fut.result()))
+            except Exception as e:
+                log(f"  ! [{key}] item failed: {e}")
+
+    # Restore original order per section
+    for key in buckets:
+        buckets[key].sort(key=lambda pair: pair[0])
+        result[key]["items"] = [item for _, item in buckets[key]]
+
+    # ---- PHASE 3: community posts -----------------------------------------
+    if include_posts:
+        result["posts"], _ = fetch_community_posts(base, max_posts, workers, fetch_comments=True)
+
+    return result
+
 
 def render_txt(result: dict) -> str:
     L = []
@@ -495,8 +596,6 @@ def render_txt(result: dict) -> str:
             for c in comments:
                 reply_indent = "    " if c.get("parent") else ""
                 L.append(f"{reply_indent}> {c.get('author')} ({c.get('like_count')} likes): {c.get('text')}")
-                for r in c.get("replies", []):
-                    L.append(f"{reply_indent}    >> {r.get('author')}: {r.get('text')}")
 
     posts = result.get("posts", [])
     L.append("")
@@ -527,64 +626,20 @@ def render_txt(result: dict) -> str:
     return "\n".join(L)
 
 
-# --------------------------------------------------------------------------
-# Main pipeline
-# --------------------------------------------------------------------------
-
-def scrape_channel(url: str, max_videos: int | None, max_comments: int | None,
-                   max_posts: int | None, include_transcripts=True, include_posts=True):
-    url = normalize_channel_url(url)
-    ch = resolve_channel(url)
-    base = ch["url"]
-
-    result = {
-        "source_url": url,
-        "scraped_at": datetime.now(timezone.utc).isoformat(),
-        "channel": ch,
-        "videos": {"items": []},
-        "shorts": {"items": []},
-        "live": {"items": []},
-        "posts": [],
-    }
-
-    tabs = [("videos", "videos"), ("shorts", "shorts"), ("streams", "live")]
-    for tab, key in tabs:
-        items = list_channel_items(base, tab, max_videos)
-        for i, item in enumerate(items, 1):
-            log(f"  [{key} {i}/{len(items)}] {item['title'][:60]}")
-            if include_transcripts:
-                item["transcript"] = get_transcript(item["video_id"])
-                status = "ok" if item["transcript"] else "none"
-                log(f"     transcript: {status}")
-            else:
-                item["transcript"] = None
-            details, comments = fetch_video_details_and_comments(item["url"], max_comments)
-            item["details"] = details
-            item["comments"] = comments
-            log(f"     comments: {len(comments)}")
-            time.sleep(0.3)
-        result[key]["items"] = items
-
-    if include_posts:
-        posts, _ = fetch_community_posts(base, max_posts, fetch_comments=True)
-        result["posts"] = posts
-
-    return result
-
-
 def main():
-    ap = argparse.ArgumentParser(description="Scrape a whole YouTube channel into JSON + TXT on Desktop")
+    ap = argparse.ArgumentParser(description="Concurrently scrape a whole YouTube channel into JSON + TXT on Desktop")
     ap.add_argument("channel_url", help="Any YouTube channel link (@handle, /channel/, /c/, /user/)")
     ap.add_argument("--max-videos", type=int, default=None, help="Max items per tab (default: all)")
     ap.add_argument("--max-comments", type=int, default=None, help="Max comments per video (default: all)")
     ap.add_argument("--max-posts", type=int, default=None, help="Max community posts (default: all)")
+    ap.add_argument("--workers", type=int, default=8, help="Parallel workers (default 8; don't go crazy or YT rate-limits you)")
     ap.add_argument("--no-transcripts", action="store_true", help="Skip transcripts")
     ap.add_argument("--no-posts", action="store_true", help="Skip community posts")
     ap.add_argument("--outdir", default=DESKTOP, help=f"Output directory (default: {DESKTOP})")
     args = ap.parse_args()
 
     t0 = time.time()
-    log(f"Starting scrape of {args.channel_url}")
+    log(f"Starting CONCURRENT scrape of {args.channel_url} with {args.workers} workers")
     result = scrape_channel(
         args.channel_url,
         args.max_videos,
@@ -592,6 +647,7 @@ def main():
         args.max_posts,
         include_transcripts=not args.no_transcripts,
         include_posts=not args.no_posts,
+        workers=args.workers,
     )
 
     os.makedirs(args.outdir, exist_ok=True)

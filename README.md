@@ -1,6 +1,15 @@
-# 📺 YouTube Channel Full Scraper
+# 📺 YouTube Channel Full Scraper ⚡ (Concurrent)
 
 Paste a YouTube **channel link** → get **everything** in a single JSON + single TXT file, saved straight to your **Desktop**.
+
+## ⚡ Concurrent by design
+
+Everything runs **simultaneously**, not one by one:
+- Videos, Shorts, and Live tabs are all listed at the same time
+- Every video/short/live item is processed (transcript + comments) in a parallel thread pool (`--workers 8` default)
+- Community post comments are also fetched in parallel
+
+This makes big channels ~8x faster than a sequential scrape.
 
 ## What it pulls
 
