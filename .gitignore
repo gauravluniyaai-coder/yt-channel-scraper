@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+*_full_scrape_*.json
+*_full_scrape_*.txt
